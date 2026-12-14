@@ -22,6 +22,24 @@ function config(){
 }
 function cookies(req){return Object.fromEntries((req.headers.cookie||'').split(';').map(x=>x.trim().split(/=(.*)/s).slice(0,2)).filter(x=>x.length===2));}
 function cookie(c,name,value,age){return `${name}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${age}${c.origin.startsWith('https:')?'; Secure':''}`;}
+const REFRESH_AGE=30*24*60*60;
+function sessionCookies(c,session){
+ const access=typeof session?.access_token==='string'&&session.access_token;
+ const refresh=typeof session?.refresh_token==='string'&&session.refresh_token;
+ if(!access||!refresh||/[;\r\n]/.test(access+refresh))throw err(503,'Authentication session unavailable. Try again.');
+ return [cookie(c,'cd_access',access,Math.max(1,Math.min(Number(session.expires_in)||3600,3600))),cookie(c,'cd_refresh',refresh,REFRESH_AGE)];
+}
+function clearSession(c,res,csrf=false){res.setHeader('Set-Cookie',[cookie(c,'cd_access','',0),cookie(c,'cd_refresh','',0),...(csrf?[cookie(c,'cd_csrf','',0)]:[])]);}
+async function renew(c,refresh){return remote(c,'/auth/v1/token?grant_type=refresh_token',{method:'POST',data:{refresh_token:refresh}});}
+async function authenticated(c,ck,res){
+ if(ck.cd_access){try{return await who(c,ck.cd_access);}catch(e){if(e.status===403){clearSession(c,res);throw e;}if(e.status!==401)throw e;}}
+ if(!ck.cd_refresh){clearSession(c,res);throw err(401,'Sign in required');}
+ let session;
+ try{session=await renew(c,ck.cd_refresh);}catch(e){if([400,401,403].includes(e.status)){clearSession(c,res);throw err(401,'Session expired. Sign in again.');}throw e;}
+ // Persist the rotated token even if the following account lookup is temporarily unavailable.
+ res.setHeader('Set-Cookie',sessionCookies(c,session));
+ try{return await who(c,session.access_token);}catch(e){if([401,403].includes(e.status))clearSession(c,res);throw e;}
+}
 function send(res,status,data){res.statusCode=status;if(data===undefined)return res.end();res.setHeader('Content-Type','application/json; charset=utf-8');return res.end(JSON.stringify(data));}
 function redirect(res,path){res.statusCode=303;res.setHeader('Location',path);res.end();}
 async function body(req){if(req.body!==undefined&&typeof req.body==='object'&&!Buffer.isBuffer(req.body))return req.body||{};let raw=typeof req.body==='string'?req.body:Buffer.isBuffer(req.body)?req.body.toString():'';if(req.body===undefined)for await(const chunk of req){raw+=chunk;need(raw.length<=20000,'Request too large');}need(raw.length<=20000,'Request too large');if(!raw)return {};try{return (req.headers['content-type']||'').includes('application/x-www-form-urlencoded')?Object.fromEntries(new URLSearchParams(raw)):JSON.parse(raw);}catch{throw err(400,'Invalid request');}}
@@ -38,16 +56,23 @@ const academic=(a,s,kind)=>kind==='attendance'?{id:a.id,studentId:a.student_id,n
 const csv=v=>{let s=String(v??'');if(/^[\s]*[=+\-@]|^[\t\r\n]/.test(s))s="'"+s;return '"'+s.replaceAll('"','""')+'"';};
 const visible=(p,s)=>(!p.course||p.course.toLowerCase()===s.course.toLowerCase())&&(p.semester==null||p.semester===s.semester);
 const dateTime=v=>{if(!v)return null;need(typeof v==='string'&&/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/.test(v)&&!isNaN(Date.parse(v+'+05:30')),'Invalid date/time');return new Date(v+'+05:30').toISOString();};
-export default async function handler(req,res){res.setHeader('Cache-Control','no-store');let path='';try{const c=config(), q=new URL(req.url,c.origin).searchParams, route=q.get('route')||'', parsed=new URL(route.startsWith('/')?route:'/invalid','http://route.local');path=parsed.pathname;const method=req.method||'GET', ck=cookies(req);let d={};if(!['GET','HEAD'].includes(method)){d=await body(req);need(d&&typeof d==='object'&&!Array.isArray(d));if(req.headers.origin!==c.origin||!same(ck.cd_csrf,req.headers['x-csrf-token']||d._csrf))throw err(403,'Invalid request origin or session. Refresh the page.');}
+export default async function handler(req,res){res.setHeader('Cache-Control','no-store');let path='';try{const c=config(), q=new URL(req.url,c.origin).searchParams, route=q.get('route')||'', parsed=new URL(route.startsWith('/')?route:'/invalid','http://route.local');path=parsed.pathname;const method=req.method||'GET', ck=cookies(req);let d={};if(!['GET','HEAD'].includes(method)){d=await body(req);need(d&&typeof d==='object'&&!Array.isArray(d));if(req.headers.origin!==c.origin){if(path==='/login')console.warn('[CampusDesk login security] Origin mismatch',{originPresent:!!req.headers.origin,opaqueOrigin:req.headers.origin==='null'});throw err(403,path==='/login'?'Login origin rejected. Open the official CampusDesk URL and retry.':'Invalid request origin or session. Refresh the page.');}if(!same(ck.cd_csrf,req.headers['x-csrf-token']||d._csrf)){if(path==='/login')console.warn('[CampusDesk login security] CSRF mismatch',{cookiePresent:!!ck.cd_csrf,tokenPresent:!!(req.headers['x-csrf-token']||d._csrf)});throw err(403,path==='/login'?'Secure login session expired or cookies blocked. Refresh and retry.':'Invalid request origin or session. Refresh the page.');}}
  if(path==='/csrf'&&method==='GET'){let token=/^[a-f0-9]{64}$/.test(ck.cd_csrf||'')?ck.cd_csrf:randomBytes(32).toString('hex');res.setHeader('Set-Cookie',cookie(c,'cd_csrf',token,86400));return send(res,200,{token,headerName:'X-CSRF-Token',parameterName:'_csrf'});}
  if(path==='/public/mail'&&method==='GET')return send(res,200,{enabled:true});
  if(path==='/public/register'&&method==='POST'){const e=email(d.email);await remote(c,'/auth/v1/signup?redirect_to='+encodeURIComponent(c.origin+'/login.html'),{method:'POST',data:{email:e,password:password(d.password),data:{campus_student:true,name:str(d.name,100),rollNo:roll(d.rollNo),course:str(d.course,80),semester:num(d.semester,1,12)}}});return send(res,201);}
  if(path==='/public/reset-request'&&method==='POST'){await remote(c,'/auth/v1/recover?redirect_to='+encodeURIComponent(c.origin+'/reset.html'),{method:'POST',data:{email:email(d.email)}});return send(res,204);}
  if(path==='/public/verify-request'&&method==='POST'){await remote(c,'/auth/v1/resend',{method:'POST',data:{type:'signup',email:email(d.email),options:{email_redirect_to:c.origin+'/login.html'}}});return send(res,204);}
  if(path==='/public/reset'&&method==='POST'){const token=str(d.token,8000);await remote(c,'/auth/v1/user',{method:'PUT',token,data:{password:password(d.password)}});return send(res,204);}
- if(path==='/login'&&method==='POST'){try{let session=await remote(c,'/auth/v1/token?grant_type=password',{method:'POST',data:{email:email(d.username),password:loginPassword(d.password)}});let a=await who(c,session.access_token);res.setHeader('Set-Cookie',cookie(c,'cd_access',session.access_token,Math.min(session.expires_in||3600,3600)));return redirect(res,a.admin?'/':'/student.html');}catch(e){const safeReasons=['Verify your email first','Account awaiting approval or blocked','Invalid email','Enter your password'];console.warn('[CampusDesk login]',e.status||500,safeReasons.includes(e.message)?e.message:'Authentication rejected; check preceding auth status if present');if(e.status>=500)throw e;return redirect(res,'/login.html?error');}}
- if(path==='/logout'&&method==='POST'){if(ck.cd_access)await remote(c,'/auth/v1/logout',{method:'POST',token:ck.cd_access}).catch(()=>{});res.setHeader('Set-Cookie',[cookie(c,'cd_access','',0),cookie(c,'cd_csrf','',0)]);return redirect(res,'/login.html?logout');}
- const a=await who(c,ck.cd_access);if(path==='/me'&&method==='GET')return send(res,200,{username:a.user.email,admin:a.admin,student:a.student});
+ if(path==='/login'&&method==='POST'){try{let session=await remote(c,'/auth/v1/token?grant_type=password',{method:'POST',data:{email:email(d.username),password:loginPassword(d.password)}});let a=await who(c,session.access_token);res.setHeader('Set-Cookie',sessionCookies(c,session));return redirect(res,a.admin?'/':'/student.html');}catch(e){const safeReasons=['Verify your email first','Account awaiting approval or blocked','Invalid email','Enter your password'];console.warn('[CampusDesk login]',e.status||500,safeReasons.includes(e.message)?e.message:'Authentication rejected; check preceding auth status if present');if(e.status>=500)throw e;return redirect(res,'/login.html?error');}}
+ if(path==='/logout'&&method==='POST'){
+  try{
+   let revoked=false;
+   if(ck.cd_access){try{await remote(c,'/auth/v1/logout?scope=local',{method:'POST',token:ck.cd_access});revoked=true;}catch(e){if(e.status!==401)throw e;}}
+   if(!revoked&&ck.cd_refresh){const session=await renew(c,ck.cd_refresh);await remote(c,'/auth/v1/logout?scope=local',{method:'POST',token:session.access_token});}
+  }catch(e){console.warn('[CampusDesk logout] upstream revocation unavailable',e.status||500);}
+  clearSession(c,res,true);return redirect(res,'/login.html?logout');
+ }
+ const a=await authenticated(c,ck,res);if(path==='/me'&&method==='GET')return send(res,200,{username:a.user.email,admin:a.admin,student:a.student});
  if(path.startsWith('/student/')){if(!a.student)throw err(403,'Student access only');const s=await one(c,'students',{id:eq(a.id)});if(!s)throw err(403,'Student record unavailable');const filter={student_id:eq(a.id)};if(method==='GET'){let out;switch(path){case '/student/profile':out=s;break;case '/student/attendance':out=await rows(c,'attendance',{...filter,order:'attendance_date.desc'});break;case '/student/marks':out=await rows(c,'marks',{...filter,order:'subject.asc,exam.asc'});break;case '/student/posts':out=(await rows(c,'campus_posts',{order:'created_at.desc'})).filter(p=>visible(p,s));break;case '/student/requests':out=await rows(c,'campus_requests',{...filter,order:'created_at.desc'});break;case '/student/services':out=await rows(c,'student_services',{...filter,order:'id.desc'});break;default:throw err(404,'Not found');}return send(res,200,out);}
  if(path==='/student/requests'&&method==='POST'){const kind=choice(d.kind,['LEAVE','COMPLAINT','SUBMISSION']);let post_id=null,title=str(d.title),link=url(d.link);if(kind==='SUBMISSION'){post_id=num(d.postId);let p=await one(c,'campus_posts',{id:eq(post_id)});need(p&&p.kind==='ASSIGNMENT'&&visible(p,s),'Assignment unavailable');need(!p.due_at||Date.parse(p.due_at)>=Date.now(),'Submission deadline passed');need(link,'Submission link required');title=p.title;}else need(d.postId==null);await mutate(c,'campus_requests','POST',{student_id:a.id,kind,post_id,title,details:str(d.details,4000),link});return send(res,204);}throw err(404,'Not found');}
  if(!a.admin)throw err(403,'Administrator access only');
