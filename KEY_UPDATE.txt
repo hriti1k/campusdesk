@@ -1,0 +1,18 @@
+CampusDesk 2.1 — Supabase API key update
+
+Extract into your existing CampusDesk Vercel project, replacing api/handler.js,
+test/handler.test.js and .env.example. This archive does not contain .env and
+does not modify your database, existing admin UID, frontend or hosting config.
+
+In the CampusDesk Supabase project's API Keys settings, copy the publishable
+key and the server-only secret key. Edit your existing .env (not .env.example):
+rename SUPABASE_ANON_KEY to SUPABASE_PUBLISHABLE_KEY and replace its value;
+rename SUPABASE_SERVICE_ROLE_KEY to SUPABASE_SECRET_KEY and replace its value.
+Keep SUPABASE_URL, ADMIN_USER_ID and APP_ORIGIN unchanged. Both new keys must
+be set together. Never share or commit .env, or put the secret in public JS.
+
+Run npm test (4 mock tests), then npm run dev. Verify admin login, database
+reads/writes and student signup/approval before deploying. Use the same new
+variable names in Vercel. Legacy credentials remain a fallback only when both
+new variables are absent. Do not revoke legacy keys until dependent services
+have been checked. No live Supabase test was possible in this environment.
